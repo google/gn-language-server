@@ -14,6 +14,8 @@
 
 name: CI
 
+permissions: {}
+
 on:
   push:
     branches:
@@ -33,6 +35,8 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -65,6 +69,8 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@8a40291d6a0a08b8fb98b13bad5a0305b42d5f9c  # 1.92.0
@@ -104,6 +110,8 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
             vscode_target: win32-x64
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     env:
       CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
     name: build (${{ matrix.vscode_target }})
@@ -145,6 +153,8 @@ jobs:
 
   build-intellij-plugin:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
       - build-server-and-extension
     name: build IntelliJ plugin
@@ -186,6 +196,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       id-token: write
       attestations: write
     needs:
@@ -202,14 +213,23 @@ jobs:
 
   upload-release-artifacts:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ startsWith(github.ref, 'refs/tags/v') && 'gn-language-server-github-release' || format('gn-language-server-stage-{0}', github.ref) }}
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: read
+      id-token: write  # Required for Workload Identity Federation with OSS Exit Gate
+    outputs:
+      expected_assets: ${{ steps.stage_release.outputs.expected_assets }}
     needs:
       - build-server-and-extension
       - build-intellij-plugin
       - test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: vscode-gn-vsix-*
@@ -239,15 +259,213 @@ jobs:
         shell: bash
       - run: ls -l .
         working-directory: artifacts
-      - run: gh release upload "${GITHUB_REF_NAME}" artifacts/*
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare release staging directory and EXIT_GATE_CHANGELOG
+        id: stage_release
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          umask 077
+          stage_dir="${RUNNER_TEMP}/gn-language-server-stage"
+          rm -rf "${stage_dir}"
+          mkdir -p "${stage_dir}"
+
+          shopt -s nullglob
+          assets=(artifacts/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "ERROR: no release artifacts found in artifacts/" >&2
+            exit 1
+          fi
+
+          asset_names=()
+          for f in "${assets[@]}"; do
+            if [ ! -f "${f}" ]; then
+              echo "ERROR: unexpected non-file entry in artifacts/: ${f}" >&2
+              exit 1
+            fi
+            cp -p "${f}" "${stage_dir}/"
+            asset_names+=("$(basename "${f}")")
+          done
+
+          expected_assets="$(printf '%s\n' "${asset_names[@]}" | jq -R . | jq -cs .)"
+          echo "expected_assets=${expected_assets}" >> "${GITHUB_OUTPUT}"
+
+          prev_tag=""
+          if git rev-parse --verify --quiet "HEAD^" >/dev/null; then
+            mapfile -t prev_tags < <(git tag --merged "HEAD^" --list 'v*' --sort=-version:refname)
+            prev_tag="${prev_tags[0]:-}"
+          fi
+
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "${prev_tag}" ]; then
+              git log --first-parent --pretty=format:'* %s (%h)' "${prev_tag}..HEAD"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev_tag}...${TAG_NAME}"
+            else
+              git log --first-parent -n 50 --pretty=format:'* %s (%h)' HEAD
+              echo ""
+            fi
+          } > "${stage_dir}/EXIT_GATE_CHANGELOG"
+
+          ls -la "${stage_dir}"
+      - name: Authenticate to OSS Exit Gate via WIF
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+      - name: Set up gcloud CLI
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Upload assets to Artifact Registry and trigger OSS Exit Gate release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: gn-language-server--githubreleases
+          PACKAGE_NAME: gn-language-server
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/gn-language-server/githubreleases/manifests
+        run: |
+          set -euo pipefail
+          umask 077
+          stage_dir="${RUNNER_TEMP}/gn-language-server-stage"
+          staging_version="r${RUN_ID}a${RUN_ATTEMPT}"
+          manifest_path="${RUNNER_TEMP}/manifest-${staging_version}.json"
+          trap 'rm -rf "${stage_dir}" "${manifest_path}"' EXIT
+
+          # Remove only a colliding version from a prior failed attempt of this exact
+          # staging_version without swallowing API/auth errors.
+          existing_pkg="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --format=json | jq -r --arg pkg "${PACKAGE_NAME}" \
+              '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg))) | .name')"
+
+          if [ -n "${existing_pkg}" ]; then
+            existing_ver="$(gcloud artifacts versions list \
+              --project="${AR_PROJECT}" \
+              --location="${AR_LOCATION}" \
+              --repository="${AR_REPO}" \
+              --package="${PACKAGE_NAME}" \
+              --format=json | jq -r --arg ver "${staging_version}" \
+                '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver))) | .name')"
+            if [ -n "${existing_ver}" ]; then
+              gcloud artifacts versions delete "${staging_version}" \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${PACKAGE_NAME}" \
+                --quiet
+            fi
+          fi
+
+          gcloud artifacts generic upload \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --package="${PACKAGE_NAME}" \
+            --version="${staging_version}" \
+            --source-directory="${stage_dir}"
+
+          # Preserve pre-release GitHub Release semantics (is_prerelease: true, is_latest: false).
+          jq -n \
+            --arg pkg "${PACKAGE_NAME}" \
+            --arg ver "${staging_version}" \
+            --arg tag "${TAG_NAME}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    { name: $pkg, version: $ver }
+                  ]
+                }
+              ],
+              registry_config: {
+                github_releases: {
+                  name: $tag,
+                  tag: $tag,
+                  is_draft: false,
+                  is_prerelease: true,
+                  is_latest: false
+                }
+              }
+            }' > "${manifest_path}"
+
+          gcloud storage cp --if-generation-match=0 \
+            "${manifest_path}" \
+            "${MANIFEST_BUCKET}/manifest-${staging_version}.json"
+
+  wait-for-github-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    needs:
+      - upload-release-artifacts
+    steps:
+      - name: Wait for GitHub Release publication
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          EXPECTED_ASSETS: ${{ needs.upload-release-artifacts.outputs.expected_assets }}
+        run: |
+          set -euo pipefail
+          timeout_seconds=900
+          interval_seconds=20
+          deadline=$((SECONDS + timeout_seconds))
+
+          if [ -z "${EXPECTED_ASSETS}" ] || [ "${EXPECTED_ASSETS}" = "[]" ]; then
+            echo "ERROR: expected_assets output from upload-release-artifacts is empty" >&2
+            exit 1
+          fi
+
+          echo "Waiting up to ${timeout_seconds}s for published GitHub Release ${TAG_NAME} with all expected assets..."
+          while true; do
+            rc=0
+            release_json="$(gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft,isPrerelease,assets 2>&1)" || rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              is_draft="$(jq -r '.isDraft' <<< "${release_json}")"
+              missing="$(jq -r --argjson expected "${EXPECTED_ASSETS}" '
+                (.assets | map(.name)) as $actual
+                | ($expected - $actual)
+                | join(", ")
+              ' <<< "${release_json}")"
+              if [ "${is_draft}" = "false" ] && [ -z "${missing}" ]; then
+                actual_count="$(jq '.assets | length' <<< "${release_json}")"
+                echo "GitHub Release ${TAG_NAME} is published (isDraft=false) with all ${actual_count} expected assets attached."
+                exit 0
+              fi
+              echo "Release ${TAG_NAME} exists (isDraft=${is_draft}), waiting for missing assets: ${missing:-<none>}"
+            else
+              echo "Release ${TAG_NAME} not available yet (gh exit ${rc}): ${release_json}"
+            fi
+
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "ERROR: timed out after ${timeout_seconds}s waiting for published GitHub Release ${TAG_NAME} with all expected assets." >&2
+              exit 1
+            fi
+            sleep "${interval_seconds}"
+          done
 
   publish-vscode:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
-      - upload-release-artifacts
+      - wait-for-github-release
       - test
     steps:
       - uses: actions/checkout@v4
@@ -275,8 +493,10 @@ jobs:
 
   publish-cargo:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
-      - upload-release-artifacts
+      - wait-for-github-release
       - test
     steps:
       - uses: actions/checkout@v4
@@ -289,8 +509,10 @@ jobs:
   publish-intellij:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
-      - upload-release-artifacts
+      - wait-for-github-release
       - test
     steps:
       - uses: actions/checkout@v4
