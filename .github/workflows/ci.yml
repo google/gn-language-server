@@ -293,6 +293,24 @@ jobs:
           expected_assets="$(printf '%s\n' "${asset_names[@]}" | jq -R . | jq -cs .)"
           echo "expected_assets=${expected_assets}" >> "${GITHUB_OUTPUT}"
 
+          # Derive GitHub Release pre-release/latest flags using the same check
+          # as marketplace publishing (odd minor -> exit 0 -> pre-release).
+          rc=0
+          prerelease_out="$(python3 scripts/is_prerelease.py 2>&1)" || rc=$?
+          if [ "${rc}" -eq 0 ]; then
+            is_prerelease="true"
+            is_latest="false"
+          elif [ "${rc}" -eq 1 ] && [ -z "${prerelease_out}" ]; then
+            is_prerelease="false"
+            is_latest="true"
+          else
+            echo "ERROR: scripts/is_prerelease.py failed (exit ${rc}): ${prerelease_out}" >&2
+            exit 1
+          fi
+          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "is_latest=${is_latest}" >> "${GITHUB_OUTPUT}"
+          echo "Derived release flags: is_prerelease=${is_prerelease}, is_latest=${is_latest}"
+
           prev_tag=""
           if git rev-parse --verify --quiet "HEAD^" >/dev/null; then
             mapfile -t prev_tags < <(git tag --merged "HEAD^" --list 'v*' --sort=-version:refname)
@@ -334,9 +352,16 @@ jobs:
           AR_REPO: gn-language-server--githubreleases
           PACKAGE_NAME: gn-language-server
           MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/gn-language-server/githubreleases/manifests
+          IS_PRERELEASE: ${{ steps.stage_release.outputs.is_prerelease }}
+          IS_LATEST: ${{ steps.stage_release.outputs.is_latest }}
         run: |
           set -euo pipefail
           umask 077
+          if [[ "${IS_PRERELEASE}" != "true" && "${IS_PRERELEASE}" != "false" ]] || \
+             [[ "${IS_LATEST}" != "true" && "${IS_LATEST}" != "false" ]]; then
+            echo "ERROR: invalid release flags: is_prerelease='${IS_PRERELEASE}', is_latest='${IS_LATEST}'" >&2
+            exit 1
+          fi
           stage_dir="${RUNNER_TEMP}/gn-language-server-stage"
           staging_version="r${RUN_ID}a${RUN_ATTEMPT}"
           manifest_path="${RUNNER_TEMP}/manifest-${staging_version}.json"
@@ -377,11 +402,14 @@ jobs:
             --version="${staging_version}" \
             --source-directory="${stage_dir}"
 
-          # Preserve pre-release GitHub Release semantics (is_prerelease: true, is_latest: false).
+          # Derive GitHub Release flags from scripts/is_prerelease.py
+          # (odd minor -> is_prerelease: true, is_latest: false; even minor -> stable/latest).
           jq -n \
             --arg pkg "${PACKAGE_NAME}" \
             --arg ver "${staging_version}" \
             --arg tag "${TAG_NAME}" \
+            --argjson is_prerelease "${IS_PRERELEASE}" \
+            --argjson is_latest "${IS_LATEST}" \
             '{
               publish_all: false,
               publishing_groups: [
@@ -396,8 +424,8 @@ jobs:
                   name: $tag,
                   tag: $tag,
                   is_draft: false,
-                  is_prerelease: true,
-                  is_latest: false
+                  is_prerelease: $is_prerelease,
+                  is_latest: $is_latest
                 }
               }
             }' > "${manifest_path}"
