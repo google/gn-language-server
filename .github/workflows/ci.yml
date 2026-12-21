@@ -38,15 +38,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: 1.25.5
       - uses: dtolnay/rust-toolchain@8a40291d6a0a08b8fb98b13bad5a0305b42d5f9c  # 1.92.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '22'
@@ -57,7 +57,7 @@ jobs:
       - run: cargo clippy
       - run: cargo install --force --locked cargo-deny@0.18.2
       - run: cargo deny check licenses
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20.x
       - run: npm ci
@@ -72,12 +72,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@8a40291d6a0a08b8fb98b13bad5a0305b42d5f9c  # 1.92.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '22'
@@ -116,14 +116,14 @@ jobs:
       CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
     name: build (${{ matrix.vscode_target }})
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
     - run: sudo apt-get install musl-tools ${{ matrix.extra_apt_packages }}
       if: matrix.os == 'ubuntu-latest'
     - uses: dtolnay/rust-toolchain@8a40291d6a0a08b8fb98b13bad5a0305b42d5f9c  # 1.92.0
       with:
         targets: ${{ matrix.rust_target }}
     - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
         node-version: 20.x
     - run: npm ci
@@ -133,11 +133,11 @@ jobs:
     - run: npx vsce package $(if python3 ../scripts/is_prerelease.py; then echo --pre-release; fi) --target=${{ matrix.vscode_target }}
       working-directory: vscode-gn
       shell: bash
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: vscode-gn-vsix-${{ matrix.vscode_target }}
         path: vscode-gn/gn-${{ matrix.vscode_target }}-*.vsix
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: gn-language-server-${{ matrix.rust_target }}
         path: vscode-gn/dist/gn-language-server*
@@ -145,7 +145,7 @@ jobs:
       working-directory: vscode-gn
       shell: bash
       if: matrix.vscode_secondary_target
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: vscode-gn-vsix-${{ matrix.vscode_secondary_target }}
         path: vscode-gn/gn-${{ matrix.vscode_secondary_target }}-*.vsix
@@ -159,13 +159,13 @@ jobs:
       - build-server-and-extension
     name: build IntelliJ plugin
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-java@v5
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+    - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
       with:
         distribution: temurin
         java-version: '22'
     - uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2  # v5.0.0
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         pattern: gn-language-server-*
         path: ${{ github.workspace }}/lsp-prebuilts
@@ -187,7 +187,7 @@ jobs:
         GN_LSP_PREBUILTS: ${{ github.workspace }}/lsp-prebuilts
         JETBRAINS_CERT: ${{ secrets.JETBRAINS_CERT }}
         JETBRAINS_PRIVATE_KEY: ${{ secrets.JETBRAINS_PRIVATE_KEY }}
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: intellij-gn
         path: intellij-gn/build/distributions/intellij-gn-*-signed.zip
@@ -203,11 +203,11 @@ jobs:
       - build-server-and-extension
       - build-intellij-plugin
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: ${{ github.workspace }}/artifacts
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: artifacts/**
 
@@ -496,15 +496,15 @@ jobs:
       - wait-for-github-release
       - test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: vscode-gn-vsix-*
           path: ${{ github.workspace }}/vscode-gn
           merge-multiple: true
       - run: ls -l *.vsix
         working-directory: vscode-gn
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20.x
       - run: npm ci
@@ -527,7 +527,7 @@ jobs:
       - wait-for-github-release
       - test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@8a40291d6a0a08b8fb98b13bad5a0305b42d5f9c  # 1.92.0
       - run: cargo publish
         env:
@@ -543,13 +543,13 @@ jobs:
       - wait-for-github-release
       - test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '22'
       - uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2  # v5.0.0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: intellij-gn
           path: ${{ github.workspace }}/intellij-gn/artifacts
