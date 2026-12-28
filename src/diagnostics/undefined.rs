@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashSet, sync::OnceLock, time::Instant};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use either::Either;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
@@ -27,60 +32,69 @@ use crate::{
     parser::{Expr, Identifier, LValue, PrimaryExpr},
 };
 
-fn builtin_scope() -> HashSet<String> {
-    static SCOPE: OnceLock<HashSet<String>> = OnceLock::new();
-    SCOPE
-        .get_or_init(|| {
-            let mut scope = HashSet::new();
-            for keyword in ["true", "false"] {
-                scope.insert(keyword.to_string());
-            }
-            for symbol in BUILTINS.all() {
-                scope.insert(symbol.name.to_string());
-            }
-            scope
-        })
-        .clone()
+fn builtin_scope() -> &'static HashSet<&'static str> {
+    static SCOPE: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SCOPE.get_or_init(|| {
+        ["true", "false"]
+            .into_iter()
+            .chain(BUILTINS.all().map(|symbol| symbol.name))
+            .collect()
+    })
 }
 
-#[derive(Clone)]
-enum EnvironmentTracker {
-    Ok(HashSet<String>),
-    Untrackable,
+/// Tracks names defined in a scope. Names defined in enclosing scopes are
+/// looked up through `parent`, so entering a scope does not copy them.
+#[derive(Default)]
+struct EnvironmentTracker<'a> {
+    parent: Option<&'a EnvironmentTracker<'a>>,
+    names: HashSet<&'a str>,
+    imported_files: Vec<Arc<AnalyzedFile>>,
+    imported_paths: HashSet<PathBuf>,
+    untrackable: bool,
 }
 
-impl EnvironmentTracker {
+impl<'a> EnvironmentTracker<'a> {
     pub fn new() -> Self {
-        Self::Ok(builtin_scope())
+        Default::default()
+    }
+
+    /// Creates a tracker for a scope nested in this one.
+    pub fn new_child(&'a self) -> Self {
+        Self {
+            parent: Some(self),
+            untrackable: self.untrackable,
+            ..Default::default()
+        }
     }
 
     pub fn may_contain(&self, name: &str) -> bool {
-        match self {
-            EnvironmentTracker::Ok(env) => env.contains(name),
-            EnvironmentTracker::Untrackable => true,
+        if self.untrackable || builtin_scope().contains(name) {
+            return true;
         }
+        std::iter::successors(Some(self), |tracker| tracker.parent).any(|tracker| {
+            tracker.names.contains(name)
+                || tracker
+                    .imported_files
+                    .iter()
+                    .any(|file| file.exports.get().variables.contains_key(name))
+        })
     }
 
-    pub fn insert(&mut self, name: &str) {
-        match self {
-            EnvironmentTracker::Ok(env) => {
-                env.insert(name.to_string());
-            }
-            EnvironmentTracker::Untrackable => {}
-        }
+    pub fn insert(&mut self, name: &'a str) {
+        self.names.insert(name);
+    }
+
+    pub fn import(&mut self, path: &Path, analyzer: &WorkspaceAnalyzer, request_time: Instant) {
+        analyzer.collect_imports(
+            path,
+            request_time,
+            &mut self.imported_files,
+            &mut self.imported_paths,
+        );
     }
 
     pub fn set_untrackable(&mut self) {
-        *self = EnvironmentTracker::Untrackable;
-    }
-}
-
-impl<'s> Extend<&'s str> for EnvironmentTracker {
-    fn extend<T: IntoIterator<Item = &'s str>>(&mut self, iter: T) {
-        match self {
-            EnvironmentTracker::Ok(env) => env.extend(iter.into_iter().map(|s| s.to_string())),
-            EnvironmentTracker::Untrackable => {}
-        }
+        self.untrackable = true;
     }
 }
 
@@ -113,11 +127,11 @@ impl<'p> Identifier<'p> {
 
 impl<'p> PrimaryExpr<'p> {
     fn collect_undefined_identifiers(
-        &self,
+        &'p self,
         file: &'p AnalyzedFile,
         analyzer: &WorkspaceAnalyzer,
         request_time: Instant,
-        tracker: &mut EnvironmentTracker,
+        tracker: &mut EnvironmentTracker<'p>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         match self {
@@ -194,11 +208,11 @@ impl<'p> PrimaryExpr<'p> {
 
 impl<'p> Expr<'p> {
     fn collect_undefined_identifiers(
-        &self,
+        &'p self,
         file: &'p AnalyzedFile,
         analyzer: &WorkspaceAnalyzer,
         request_time: Instant,
-        tracker: &mut EnvironmentTracker,
+        tracker: &mut EnvironmentTracker<'p>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         match self {
@@ -242,11 +256,11 @@ impl<'p> Expr<'p> {
 
 impl<'p> AnalyzedBlock<'p> {
     fn collect_undefined_identifiers(
-        &self,
-        file: &AnalyzedFile,
+        &'p self,
+        file: &'p AnalyzedFile,
         analyzer: &WorkspaceAnalyzer,
         request_time: Instant,
-        tracker: &mut EnvironmentTracker,
+        tracker: &mut EnvironmentTracker<'p>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for statement in self.top_level_statements() {
@@ -360,7 +374,7 @@ impl<'p> AnalyzedBlock<'p> {
                     file,
                     analyzer,
                     request_time,
-                    &mut tracker.clone(),
+                    &mut tracker.new_child(),
                     diagnostics,
                 );
             }
@@ -386,8 +400,7 @@ impl<'p> AnalyzedBlock<'p> {
                     }
                 }
                 AnalyzedStatement::Import(import) => {
-                    let imported_environment = analyzer.analyze_files(&import.path, request_time);
-                    tracker.extend(imported_environment.get().variables.keys().copied());
+                    tracker.import(&import.path, analyzer, request_time);
                     let file = analyzer.analyze_file(&import.path, request_time);
                     if file.document.version.is_error() {
                         tracker.set_untrackable();
@@ -420,8 +433,7 @@ pub fn collect_undefined_identifiers(
     // Process BUILDCONFIG.gn.
     let mut tracker = EnvironmentTracker::new();
     let build_config = analyzer.context().build_config.clone();
-    let environment = analyzer.analyze_files(&build_config, request_time);
-    tracker.extend(environment.get().variables.keys().copied());
+    tracker.import(&build_config, &analyzer, request_time);
 
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     file.analyzed_root.get().collect_undefined_identifiers(
@@ -432,4 +444,100 @@ pub fn collect_undefined_identifiers(
         &mut diagnostics,
     );
     diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use crate::{
+        analyzer::IndexingLevel,
+        common::{storage::DocumentStorage, workspace::WorkspaceFinder},
+    };
+
+    use super::*;
+
+    fn undefined_names(files: &[(&str, &str)]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let request_time = Instant::now();
+        let analyzer = Analyzer::new(
+            &Arc::new(Mutex::new(DocumentStorage::new())),
+            WorkspaceFinder::new(Some(dir.path())),
+            IndexingLevel::Disabled,
+        );
+        let file = analyzer
+            .analyze_file(&dir.path().join("BUILD.gn"), request_time)
+            .unwrap();
+        collect_undefined_identifiers(&file, &analyzer, request_time)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message.replace(" not defined", ""))
+            .collect()
+    }
+
+    #[test]
+    fn test_scopes() {
+        let build_gn = r#"
+            outer = config_var
+            group("a") {
+              import("//a.gni")
+              inner = [ outer, a_var, b_var, c_var ]
+              if (defined(maybe)) {
+                x = [ inner, maybe ]
+              }
+            }
+            y = [ inner, maybe, a_var, b_var ]
+            import("//b.gni")
+            group("b") {
+              z = [ a_var, b_var, _b_private, later ]
+            }
+            later = 1
+        "#;
+        assert_eq!(
+            undefined_names(&[
+                (".gn", "buildconfig = \"//BUILDCONFIG.gn\""),
+                ("BUILDCONFIG.gn", "config_var = 1"),
+                ("a.gni", "import(\"//b.gni\")\na_var = 1"),
+                ("b.gni", "b_var = 1\n_b_private = 1"),
+                ("BUILD.gn", build_gn),
+            ]),
+            [
+                "c_var",
+                "inner",
+                "maybe",
+                "a_var",
+                "b_var",
+                "a_var",
+                "_b_private",
+                "later"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_untrackable() {
+        let build_gn = r#"
+            a = before
+            group("a") {
+              forward_variables_from(invoker, "*")
+              b = anything
+              group("nested") {
+                c = anything
+              }
+            }
+            d = after_scope
+            import("//missing.gni")
+            e = anything
+        "#;
+        assert_eq!(
+            undefined_names(&[
+                (".gn", "buildconfig = \"//BUILDCONFIG.gn\""),
+                ("BUILDCONFIG.gn", ""),
+                ("BUILD.gn", build_gn),
+            ]),
+            ["before", "after_scope"]
+        );
+    }
 }
