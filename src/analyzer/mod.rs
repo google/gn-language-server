@@ -232,24 +232,6 @@ impl WorkspaceAnalyzer {
         new_file
     }
 
-    pub fn analyze_files(&self, path: &Path, request_time: Instant) -> OwnedEnvironment {
-        let mut files: Vec<Arc<AnalyzedFile>> = Vec::new();
-        self.collect_imports(path, request_time, &mut files, &mut HashSet::new());
-
-        OwnedEnvironment::new(files, |files| {
-            let mut environment = Environment::new();
-            for file in files.iter().rev() {
-                environment
-                    .variables
-                    .extend(file.exports.get().variables.clone());
-                environment
-                    .templates
-                    .extend(file.exports.get().templates.clone());
-            }
-            environment
-        })
-    }
-
     pub fn analyze_at(
         &self,
         file: &Arc<AnalyzedFile>,
@@ -296,7 +278,9 @@ impl WorkspaceAnalyzer {
         })
     }
 
-    fn collect_imports(
+    /// Appends a file and its transitive imports to `files`, except those
+    /// already in `visited`.
+    pub fn collect_imports(
         &self,
         path: &Path,
         request_time: Instant,
