@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
 use tower_lsp::lsp_types::{Location, ReferenceParams, Url};
 
 use crate::{
     analyzer::{AnalyzedBlock, AnalyzedFile, AnalyzedLink, WorkspaceAnalyzer},
-    common::error::Result,
+    common::{error::Result, storage::Document},
     server::{
         providers::utils::{get_text_document_path, lookup_target_name_string_at},
         RequestContext,
@@ -30,41 +35,64 @@ fn get_overlapping_targets<'p>(root: &AnalyzedBlock<'p>, prefix: &str) -> Vec<&'
         .collect()
 }
 
-pub async fn target_references(
-    workspace: &WorkspaceAnalyzer,
-    current_file: &AnalyzedFile,
-    target_name: &str,
-) -> Result<Vec<Location>> {
-    let bad_prefixes = get_overlapping_targets(current_file.analyzed_root.get(), target_name);
+/// Files that contain links to a given file.
+pub struct LinkingFiles {
+    path: PathBuf,
+    files: Vec<Arc<AnalyzedFile>>,
+}
 
-    let files = workspace.scan_files().await;
-
-    let mut references: Vec<Location> = Vec::new();
-    for file in files {
-        let Some(links) = file.link_index.get().get(&current_file.document.path) else {
-            continue;
-        };
-        for link in links {
-            let AnalyzedLink::Target { name, span, .. } = link else {
-                continue;
-            };
-            if bad_prefixes
-                .iter()
-                .any(|bad_prefix| name.starts_with(bad_prefix))
-            {
-                continue;
-            }
-            if !name.starts_with(target_name) {
-                continue;
-            }
-            references.push(Location {
-                uri: Url::from_file_path(&file.document.path).unwrap(),
-                range: file.document.line_index.range(*span),
-            });
+impl LinkingFiles {
+    pub async fn new(workspace: &WorkspaceAnalyzer, path: &Path) -> Self {
+        let mut files = workspace.scan_files().await;
+        files.retain(|file| file.link_index.get().contains_key(path));
+        Self {
+            path: path.to_path_buf(),
+            files,
         }
     }
 
-    Ok(references)
+    /// Returns links to targets in the file, with the document containing them.
+    pub fn target_links(&self) -> Vec<(&Document, &AnalyzedLink<'_>)> {
+        self.files
+            .iter()
+            .flat_map(|file| {
+                file.link_index.get()[&self.path]
+                    .iter()
+                    .filter(|link| matches!(link, AnalyzedLink::Target { .. }))
+                    .map(|link| (file.document.as_ref(), link))
+            })
+            .collect()
+    }
+}
+
+pub fn target_references(
+    links: &[(&Document, &AnalyzedLink<'_>)],
+    current_file: &AnalyzedFile,
+    target_name: &str,
+) -> Vec<Location> {
+    let bad_prefixes = get_overlapping_targets(current_file.analyzed_root.get(), target_name);
+
+    let mut references: Vec<Location> = Vec::new();
+    for (document, link) in links {
+        let AnalyzedLink::Target { name, span, .. } = link else {
+            continue;
+        };
+        if !name.starts_with(target_name) {
+            continue;
+        }
+        if bad_prefixes
+            .iter()
+            .any(|bad_prefix| name.starts_with(bad_prefix))
+        {
+            continue;
+        }
+        references.push(Location {
+            uri: Url::from_file_path(&document.path).unwrap(),
+            range: document.line_index.range(*span),
+        });
+    }
+
+    references
 }
 
 pub async fn references(
@@ -89,9 +117,12 @@ pub async fn references(
     };
 
     if let Some(target) = lookup_target_name_string_at(&current_file, pos) {
-        return Ok(Some(
-            target_references(&workspace, &current_file, target.name).await?,
-        ));
+        let linking_files = LinkingFiles::new(&workspace, &path).await;
+        return Ok(Some(target_references(
+            &linking_files.target_links(),
+            &current_file,
+            target.name,
+        )));
     };
 
     Ok(None)
