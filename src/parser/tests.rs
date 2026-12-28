@@ -79,6 +79,53 @@ fn smoke() {
 }
 
 #[test]
+fn strings() {
+    fn parse_string(input: &str) -> Option<(String, Vec<String>)> {
+        let input = format!("a = {input}\n");
+        let block = parse(&input);
+        if block.errors().next().is_some() {
+            return None;
+        }
+        let string = block.strings().next()?;
+        let embedded_exprs = string
+            .embedded_exprs
+            .iter()
+            .map(|expr| expr.span().as_str().to_string())
+            .collect();
+        Some((string.raw_value.to_string(), embedded_exprs))
+    }
+
+    for (raw_value, embedded_exprs) in [
+        ("", vec![]),
+        ("foo bar", vec![]),
+        ("日本語", vec![]),
+        (r#"\"foo\""#, vec![]),
+        (r"foo\\", vec![]),
+        ("$0x0A$0xff", vec![]),
+        ("$", vec![]),
+        ("$ $1 $$ ${} foo$", vec![]),
+        ("$foo", vec!["foo"]),
+        ("a${foo}b$bar/${baz.qux}$", vec!["foo", "bar", "baz.qux"]),
+        (r#"${foo["bar"]}"#, vec![r#"foo["bar"]"#]),
+        (r"\$foo\\$bar", vec!["bar"]),
+    ] {
+        assert_eq!(
+            parse_string(&format!("\"{raw_value}\"")),
+            Some((
+                raw_value.to_string(),
+                embedded_exprs.into_iter().map(str::to_string).collect()
+            ))
+        );
+    }
+
+    // Strings do not span lines.
+    assert_eq!(parse_string("\"foo\nbar\""), None);
+    assert_eq!(parse_string("\"foo\rbar\""), None);
+    assert_eq!(parse_string("\"foo"), None);
+    assert_eq!(parse_string("\"foo\\\""), None);
+}
+
+#[test]
 fn comments() {
     parse_no_errors("# comment");
     parse_no_errors("# comment\n  # comment\n");
