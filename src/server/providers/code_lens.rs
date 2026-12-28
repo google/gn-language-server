@@ -12,19 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::path::PathBuf;
 
 use serde_json::Value;
-use tower_lsp::lsp_types::{CodeLens, CodeLensParams, Command, Range};
+use tower_lsp::lsp_types::{CodeLens, CodeLensParams, Command, Location, Range};
 
 use crate::{
-    analyzer::WorkspaceAnalyzer,
     common::{error::Result, utils::format_path},
     server::{
-        providers::{references::target_references, utils::get_text_document_path},
+        providers::{
+            references::{target_references, LinkingFiles},
+            utils::get_text_document_path,
+        },
         RequestContext,
     },
 };
@@ -41,21 +40,13 @@ struct CodeLensDataTargetReferences {
     pub target_name: String,
 }
 
-async fn compute_references_lens(
-    workspace: &WorkspaceAnalyzer,
-    path: &Path,
-    range: Range,
-    target_name: &str,
-    request_time: Instant,
-) -> Result<CodeLens> {
-    let current_file = workspace.analyze_file(path, request_time);
-    let references = target_references(workspace, &current_file, target_name).await?;
+fn create_references_lens(range: Range, references: Vec<Location>) -> CodeLens {
     let title = match references.len() {
         0 => "No references".to_string(),
         1 => "1 reference".to_string(),
         n => format!("{n} references"),
     };
-    Ok(CodeLens {
+    CodeLens {
         range,
         command: Some(Command {
             command: "gn.showTargetReferences".to_string(),
@@ -66,7 +57,7 @@ async fn compute_references_lens(
             ]),
         }),
         data: None,
-    })
+    }
 }
 
 pub async fn code_lens(
@@ -91,18 +82,15 @@ pub async fn code_lens(
 
     if configs.background_indexing {
         if workspace.indexed().done() {
-            for target in &targets {
-                lens.push(
-                    compute_references_lens(
-                        &workspace,
-                        &path,
-                        current_file.document.line_index.range(target.call.span),
-                        target.name,
-                        context.request_time,
-                    )
-                    .await?,
-                );
-            }
+            // Scan the workspace once for all targets.
+            let linking_files = LinkingFiles::new(&workspace, &path).await;
+            let links = linking_files.target_links();
+            lens.extend(targets.iter().map(|target| {
+                create_references_lens(
+                    current_file.document.line_index.range(target.call.span),
+                    target_references(&links, &current_file, target.name),
+                )
+            }));
         } else {
             lens.extend(targets.iter().map(|target| {
                 let range = current_file.document.line_index.range(target.call.span);
@@ -156,14 +144,12 @@ pub async fn code_lens_resolve(
     match data {
         CodeLensData::TargetReferences(CodeLensDataTargetReferences { path, target_name }) => {
             let workspace = context.analyzer.workspace_for(&path)?;
-            compute_references_lens(
-                &workspace,
-                &path,
+            let current_file = workspace.analyze_file(&path, context.request_time);
+            let linking_files = LinkingFiles::new(&workspace, &path).await;
+            Ok(create_references_lens(
                 partial_lens.range,
-                &target_name,
-                context.request_time,
-            )
-            .await
+                target_references(&linking_files.target_links(), &current_file, &target_name),
+            ))
         }
     }
 }
@@ -172,7 +158,7 @@ pub async fn code_lens_resolve(
 mod tests {
     use itertools::Itertools;
     use serde_json::json;
-    use tower_lsp::lsp_types::{Location, Position, TextDocumentIdentifier, Url};
+    use tower_lsp::lsp_types::{Position, TextDocumentIdentifier, Url};
 
     use crate::common::testutils::testdata;
 
